@@ -20,6 +20,7 @@ import pandas as pd
 from math import ceil, floor, log10
 from pathlib import Path
 import logging
+import warnings
 import sys
 
 #   Module level logger. Handlers are attached when the first Observatory object is created.
@@ -91,6 +92,8 @@ class Observatory:
         self.plate_scale = None
         self.sky_counts = 0
         self.well_depth = None
+        #   These values have been optimized for speed and performance for the entire WCC bandpass.
+        #   As a result, they don't trigger a hard coded warning.
         self.spec_center = 6000
         self.spec_width = 7000
         self.bandpass = SpectralElement(Box1D, amplitude=1, x_0=self.spec_center, width=self.spec_width)
@@ -110,7 +113,16 @@ class Observatory:
         self.bg_magnitude = None        #   The AB magnitude of the background source (Requires PSF area to calculate)
         self.zero_mag_counts = None     #   Source counts for an AB mag = 0 PSF
         self.encircled_energy = 0.84
+        self._warn_hardcoded("encircled_energy", self.encircled_energy)
         self.jitter_interpolator = None
+
+    def _warn_hardcoded(self, name, value):
+        #   Warn that a value hard coded in the ETC is being used.
+        warnings.warn(f"Using hardcoded value for {name}: {value}", UserWarning, stacklevel=3)
+
+    def _support_file(self, file, support_data_path=None):
+        #   Join file onto support_data_path if one is given, else return file as is.
+        return str(Path(support_data_path or "") / file)
 
     def add_qe_curve(self, qe_fits_file, wave_unit='angstrom', num_curves=1, plot=False):
                 
@@ -136,11 +148,13 @@ class Observatory:
         # physical settings
         if sensor_area is None:
             sensor_area = 36*u.mm * 24*u.mm
+            self._warn_hardcoded("sensor_area", sensor_area)
         if sensor_pixel_size is None:
             if sensor_toml is not None:
                 sensor_pixel_size = (sensor_toml['pixel_size']['value'] * u.Unit(sensor_toml['pixel_size']['unit'])).to(u.um) / u.pix
             else:
                 sensor_pixel_size = 3.76*(u.um/u.pix) # Size for the Sony CMOS IMX455
+                self._warn_hardcoded("sensor_pixel_size", sensor_pixel_size)
 
         #   plate scale [arcsecond/pixel] = pixel size / (telescope diameter * f#)  * ( 206265 * arcseconds/radian)
         self.plate_scale = (sensor_pixel_size.value * 1e-6 /self.diameter_primary['value'] / self.f_num * 206265)
@@ -150,18 +164,18 @@ class Observatory:
         if sensor_toml is not None:
 
             gain_cols = ['gain_setting', 'gain']
-            gain = self.get_interpolated_value(str(Path(support_data_path or "") / sensor_toml['gain_curve']), gain_setting, gain_cols) * (u.electron / u.ct)
+            gain = self.get_interpolated_value(self._support_file(sensor_toml['gain_curve'], support_data_path), gain_setting, gain_cols) * (u.electron / u.ct)
 
             dark_current_cols = ['sensor_temperature', 'dark_current']
-            dark_current = self.get_interpolated_value(str(Path(support_data_path or "") / sensor_toml['dark_current']), sensor_temp['value'], dark_current_cols) * (u.electron / (u.s * u.pix))
+            dark_current = self.get_interpolated_value(self._support_file(sensor_toml['dark_current'], support_data_path), sensor_temp['value'], dark_current_cols) * (u.electron / (u.s * u.pix))
 
             read_noise_cols = ['gain_setting', 'read_noise']
-            read_noise = self.get_interpolated_value(str(Path(support_data_path or "") / sensor_toml['read_noise']), gain_setting, read_noise_cols) * sqrt(1.0 * u.electron / u.pix)
+            read_noise = self.get_interpolated_value(self._support_file(sensor_toml['read_noise'], support_data_path), gain_setting, read_noise_cols) * sqrt(1.0 * u.electron / u.pix)
 
             well_depth_cols = ['gain_setting', 'well_depth']
-            well_depth = self.get_interpolated_value(str(Path(support_data_path or "") / sensor_toml['well_depth']), gain_setting, well_depth_cols) * (u.electron / u.pix)
+            well_depth = self.get_interpolated_value(self._support_file(sensor_toml['well_depth'], support_data_path), gain_setting, well_depth_cols) * (u.electron / u.pix)
 
-        sensor_qe = str(Path(support_data_path or "") / sensor_toml['qe'])
+        sensor_qe = self._support_file(sensor_toml['qe'], support_data_path)
         self.qe_curves.append(f"{sensor_qe} x {num_curves}")
 
         self.sensor_area = sensor_area
@@ -191,7 +205,7 @@ class Observatory:
                    plot_title="Mirror"):
 
         self.num_mirrors += num_curves
-        mirror_qe_fits_file = str(Path(support_data_path or "") / mirror_qe_fits_file)
+        mirror_qe_fits_file = self._support_file(mirror_qe_fits_file, support_data_path)
         self.qe_curves.append(f"{mirror_qe_fits_file} x {num_curves}")
         try:    # Need the try/except due to changes to synphot API and backwards compatibility
             bp = SpectralElement.from_file(mirror_qe_fits_file, wave_unit=wave_unit)
@@ -211,7 +225,7 @@ class Observatory:
     def add_filter(self, filter_fits_file, wave_unit='angstrom', num_curves=1, support_data_path=None, plot=False,
                    plot_title="Filter"):
         
-        filter_fits_file = str(Path(support_data_path or "") / filter_fits_file)
+        filter_fits_file = self._support_file(filter_fits_file, support_data_path)
         self.filters.append(f"{filter_fits_file} x {num_curves}")
         
         bp = SpectralElement.from_file(filter_fits_file)
@@ -471,7 +485,7 @@ class Observatory:
         pickles_uk_131	M2I	      3451.44
         """
 
-        pickles_file_path = str(Path(support_data_path or "") / source_pickles_file)
+        pickles_file_path = self._support_file(source_pickles_file, support_data_path)
         self.source_spectrum = SourceSpectrum.from_file(pickles_file_path)
 
         self.source_spectrum.z = source_z
@@ -498,7 +512,7 @@ class Observatory:
         """
         template_file = self.data_observatory['astrophysics']['sources']['supernova_templates']
         if support_data_path is not None:
-            template_file = str(Path(support_data_path or "") / self.data_observatory['astrophysics']['sources']['supernova_templates'])
+            template_file = self._support_file(self.data_observatory['astrophysics']['sources']['supernova_templates'], support_data_path)
 
         data = np.loadtxt(template_file)
 
@@ -530,7 +544,7 @@ class Observatory:
         # Create background for observation
         # info from: https://etc.stsci.edu/etcstatic/users_guide/1_ref_9_background.html
         if support_data_path is not None:
-            background_file = str(Path(support_data_path or "") / background_file)
+            background_file = self._support_file(background_file, support_data_path)
         self.background_spectrum = SourceSpectrum.from_file(background_file)
         self.background_name = background_file
 
@@ -547,8 +561,8 @@ class Observatory:
                 try:
                     self.calculate_bg_normalization_magnitude()
                 except:
-                    self.logger.error("Could not calculate Background magnitude from inputs, reverting to default SB of 22.5")
                     self.bg_surface_brightness = 22.5
+                    self._warn_hardcoded("bg_surface_brightness", self.bg_surface_brightness)
                     self.calculate_bg_normalization_magnitude()
             bg_mag = self.bg_magnitude
         else:
@@ -669,6 +683,15 @@ class Observatory:
     def calc_zero_mag(self, flux=0, plot=False):
         #   make_observation overwrites the source and sky counts, preserve the current observation.
         #   bg_flux=None uses the existing background magnitude. Passing self.bg_magnitude would apply the PSF area twice.
+        # Using make_observation sets source and bg counts.
+        # Here, we don't want to change any existing measurement, we just want to calculate the source counts for a
+        # zero mag star, but we still use make_observation. So, existing source/sky counts are stored prior to calling
+        # the function, then restore the existing source/sky counts thus "preserving" the current observation,
+        # while zero mag counts are stored separately in self.zero_mag_counts. Then, this calls make_observation and
+        # the bg_flux argument assumes the units of surface brightness so if you pass a bg_magnitude
+        # (which is assumed to already be converted from SB to point source magnitude) then you do a reconversion and
+        # that applies a PSF area correction a second time. So we instead pass bg_flux=None.
+
         source_counts, sky_counts = self.source_counts, self.sky_counts
         zero_mag_counts, _ = self.make_observation(flux=flux, flux_units=u.ABmag
                                                             , bg_flux=None, bg_flux_units=u.ABmag
